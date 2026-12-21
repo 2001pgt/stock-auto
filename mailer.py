@@ -209,7 +209,7 @@ def send_report_email(
 ) -> None:
     """Send the Markdown report as a styled HTML email via Gmail SMTP SSL."""
     gmail_user = os.getenv("GMAIL_USER", "").strip()
-    gmail_password = os.getenv("GMAIL_APP_PASSWORD", "").strip()
+    gmail_password = os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
     receiver_raw = os.getenv("RECEIVER_EMAIL", "").strip()
 
     missing = [

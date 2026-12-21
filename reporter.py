@@ -240,7 +240,7 @@ def _build_prompt(
 """
         monthly_instruction = """
 5. `## 5. 과거 포착 종목 월간 추적 리포트`
-   - 섹션 제목 바로 아래에 반드시 `{{MONTHLY_TABLE}}` 플레이스홀더를 단독 줄로 그대로 배치하세요 (정확한 원본 표가 자동 삽입되므로 표를 직접 다시 옮겨 적지 마세요).
+   - 섹션 제목 바로 아래에 반드시 `[[MONTHLY_TABLE]]` 토큰을 단독 줄로 그대로 배치하세요 (정확한 원본 표가 자동 삽입되므로 표를 직접 다시 옮겨 적지 마세요).
    - 표 아래에 전체 평균 누적 수익률 및 SPY 대비 초과수익률(Alpha) 흐름을 요약하고, 이번 달 상태가 변경된 종목(`졸업` 또는 `퇴출`)의 사유와 시사점, `유지` 종목 중 주목할 만한 종목을 짚어주세요.
 """
 
@@ -275,7 +275,7 @@ def _build_prompt(
    - 기준일, 조건 충족 종목 수, 주로 포착된 섹터 분포 및 거시·업종 차원의 공통 하락 배경을 3~5줄로 핵심 요약하세요.
 
 2. `## 2. 전수조사 통과 전체 종목 요약 표`
-   - 섹션 제목 바로 아래에 반드시 `{{PASSED_TABLE}}` 플레이스홀더를 단독 줄로 그대로 배치하세요 (정확한 원본 표가 자동 삽입되므로 41개 등의 긴 표를 직접 다시 옮겨 적지 마세요).
+   - 섹션 제목 바로 아래에 반드시 `[[PASSED_TABLE]]` 토큰을 단독 줄로 그대로 배치하세요 (정확한 원본 표가 자동 삽입되므로 41개 등의 긴 표를 직접 다시 옮겨 적지 마세요).
 
 3. `## 3. 핵심 종목 심층 브리핑`
    - 통과 종목 중 주목도가 높은 **최대 5개** 종목을 선정해 종목별로 아래 형식에 맞춰 분석하세요:
@@ -409,10 +409,17 @@ def generate_report(
                     raise ValueError("Gemini API returned an empty response.")
 
                 # Deterministically inject exact calculated tables so LLM never introduces transcription typos
-                if "{{PASSED_TABLE}}" in text:
-                    text = text.replace("{{PASSED_TABLE}}", passed_table)
-                if is_monthly and "{{MONTHLY_TABLE}}" in text:
-                    text = text.replace("{{MONTHLY_TABLE}}", monthly_table)
+                text = re.sub(
+                    r"`?(?:\[\[PASSED_TABLE\]\]|\{\{?PASSED_TABLE\}\}?)`?",
+                    lambda _: passed_table,
+                    text,
+                )
+                if is_monthly:
+                    text = re.sub(
+                        r"`?(?:\[\[MONTHLY_TABLE\]\]|\{\{?MONTHLY_TABLE\}\}?)`?",
+                        lambda _: monthly_table,
+                        text,
+                    )
 
                 diagnoses = extract_diagnoses(text, passed_tickers)
                 logger.info(
