@@ -21,6 +21,11 @@ from google.genai import types
 logger = logging.getLogger(__name__)
 
 GEMINI_MODEL = "gemini-2.5-flash"
+FALLBACK_GEMINI_MODELS = (
+    "gemini-2.5-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+)
 
 DIAGNOSIS_LABELS = (
     "일시적 조정 가능성 높음",
@@ -235,8 +240,8 @@ def _build_prompt(
 """
         monthly_instruction = """
 5. `## 5. 과거 포착 종목 월간 추적 리포트`
-   - 제공된 월간 추적 표를 그대로 포함하고, 전체 평균 누적 수익률 및 SPY 대비 초과수익률(Alpha) 흐름을 요약하세요.
-   - 이번 달 상태가 변경된 종목(`졸업` 또는 `퇴출`)이 있다면 사유와 함께 핵심 시사점을 정리하고, `유지` 종목 중 주목할 만한 종목을 짚어주세요.
+   - 섹션 제목 바로 아래에 반드시 `{{MONTHLY_TABLE}}` 플레이스홀더를 단독 줄로 그대로 배치하세요 (정확한 원본 표가 자동 삽입되므로 표를 직접 다시 옮겨 적지 마세요).
+   - 표 아래에 전체 평균 누적 수익률 및 SPY 대비 초과수익률(Alpha) 흐름을 요약하고, 이번 달 상태가 변경된 종목(`졸업` 또는 `퇴출`)의 사유와 시사점, `유지` 종목 중 주목할 만한 종목을 짚어주세요.
 """
 
     zero_note = ""
@@ -270,7 +275,7 @@ def _build_prompt(
    - 기준일, 조건 충족 종목 수, 주로 포착된 섹터 분포 및 거시·업종 차원의 공통 하락 배경을 3~5줄로 핵심 요약하세요.
 
 2. `## 2. 전수조사 통과 전체 종목 요약 표`
-   - 제공된 통과 종목 표를 빠짐없이 포함하세요 (200주선 대비 하락 괴리폭이 큰 순서 유지).
+   - 섹션 제목 바로 아래에 반드시 `{{PASSED_TABLE}}` 플레이스홀더를 단독 줄로 그대로 배치하세요 (정확한 원본 표가 자동 삽입되므로 41개 등의 긴 표를 직접 다시 옮겨 적지 마세요).
 
 3. `## 3. 핵심 종목 심층 브리핑`
    - 통과 종목 중 주목도가 높은 **최대 5개** 종목을 선정해 종목별로 아래 형식에 맞춰 분석하세요:
@@ -372,42 +377,72 @@ def generate_report(
         monthly_table=monthly_table,
     )
 
+    configured_model = os.getenv("GEMINI_MODEL", "").strip()
+    candidate_models: list[str] = []
+    if configured_model:
+        candidate_models.append(configured_model)
+    for model_name in FALLBACK_GEMINI_MODELS:
+        if model_name not in candidate_models:
+            candidate_models.append(model_name)
+
     client = genai.Client(api_key=api_key)
     last_error: Optional[Exception] = None
 
-    for attempt in range(1, max_retries + 1):
-        try:
-            logger.info("Calling Gemini API (%s) attempt %d/%d...", GEMINI_MODEL, attempt, max_retries)
-            response = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=0.3,
-                ),
-            )
-            text = (response.text or "").strip()
-            if not text:
-                raise ValueError("Gemini API returned an empty response.")
+    for model_name in candidate_models:
+        for attempt in range(1, max_retries + 1):
+            try:
+                logger.info(
+                    "Calling Gemini API (%s) attempt %d/%d...",
+                    model_name,
+                    attempt,
+                    max_retries,
+                )
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        temperature=0.3,
+                    ),
+                )
+                text = (response.text or "").strip()
+                if not text:
+                    raise ValueError("Gemini API returned an empty response.")
 
-            diagnoses = extract_diagnoses(text, passed_tickers)
-            logger.info(
-                "Gemini report generated successfully (%d chars, %d diagnoses extracted).",
-                len(text),
-                len(diagnoses),
-            )
-            return text, diagnoses
+                # Deterministically inject exact calculated tables so LLM never introduces transcription typos
+                if "{{PASSED_TABLE}}" in text:
+                    text = text.replace("{{PASSED_TABLE}}", passed_table)
+                if is_monthly and "{{MONTHLY_TABLE}}" in text:
+                    text = text.replace("{{MONTHLY_TABLE}}", monthly_table)
 
-        except Exception as exc:
-            last_error = exc
-            wait_sec = 2**attempt
-            logger.warning(
-                "Gemini API call failed on attempt %d/%d: %s",
-                attempt,
-                max_retries,
-                exc,
-            )
-            if attempt < max_retries:
-                time.sleep(wait_sec)
+                diagnoses = extract_diagnoses(text, passed_tickers)
+                logger.info(
+                    "Gemini report generated successfully via %s (%d chars, %d diagnoses extracted).",
+                    model_name,
+                    len(text),
+                    len(diagnoses),
+                )
+                return text, diagnoses
+
+            except Exception as exc:
+                last_error = exc
+                err_str = str(exc)
+                if "404" in err_str or "NOT_FOUND" in err_str:
+                    logger.warning(
+                        "Model %s is unavailable (404 NOT_FOUND); trying next fallback model.",
+                        model_name,
+                    )
+                    break
+
+                wait_sec = 2**attempt
+                logger.warning(
+                    "Gemini API (%s) call failed on attempt %d/%d: %s",
+                    model_name,
+                    attempt,
+                    max_retries,
+                    exc,
+                )
+                if attempt < max_retries:
+                    time.sleep(wait_sec)
 
     logger.error("All Gemini API retries exhausted; using fallback report.")
     fallback = _build_fallback_report(
