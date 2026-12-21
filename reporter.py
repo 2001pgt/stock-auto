@@ -1,7 +1,8 @@
-"""Gemini API-powered weekly investment report generator.
+"""Gemini API-powered weekly investment report generator with Google Search grounding.
 
-Uses the `google-genai` SDK (`gemini-2.5-flash`) to turn S&P 500 screening results
-and optional monthly tracking data into a structured Korean Markdown report.
+Uses the `google-genai` SDK (`gemini-2.5-flash` with automatic fallback to `gemini-3.5-flash`
+and `gemini-3.5-flash-lite`) plus Google Search grounding to generate a conclusion-first
+Korean equity research report.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from datetime import date
 from typing import Any, Optional
 
 import pandas as pd
+import yfinance as yf
 from google import genai
 from google.genai import types
 
@@ -39,8 +41,11 @@ def _is_missing(value: Any) -> bool:
         return True
     if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
         return True
-    if pd.isna(value):
-        return True
+    try:
+        if pd.isna(value):
+            return True
+    except (TypeError, ValueError):
+        pass
     return False
 
 
@@ -69,11 +74,8 @@ def _build_markdown_table(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join([header_line, separator_line, *body_lines])
 
 
-def format_passed_table(passed_df: pd.DataFrame) -> str:
-    """Format screening results DataFrame into a clean Korean Markdown table."""
-    if passed_df.empty:
-        return "_이번 주 조건 충족 종목 없음_"
-
+def _format_stock_rows(df: pd.DataFrame, include_new_tag: bool = True) -> str:
+    """Shared formatter for passed-stock and new-entry Markdown tables."""
     headers = [
         "티커",
         "기업명",
@@ -85,13 +87,23 @@ def format_passed_table(passed_df: pd.DataFrame) -> str:
         "ROE",
         "부채비율(D/E)",
         "Forward PER",
+        "Trailing PER",
         "배당수익률",
+        "FCF",
+        "실적발표일",
     ]
     rows: list[list[str]] = []
-    for _, row in passed_df.iterrows():
+    for _, row in df.iterrows():
+        ticker = str(row.get("ticker", "N/A")).strip()
+        is_new = bool(row.get("is_new", False))
+        ticker_cell = f"{ticker} [NEW]" if (include_new_tag and is_new) else ticker
+
+        fcf_status = str(row.get("fcf_status", "N/A")).strip() or "N/A"
+        earnings_date = str(row.get("next_earnings_date", "N/A")).strip() or "N/A"
+
         rows.append(
             [
-                str(row.get("ticker", "N/A")),
+                ticker_cell,
                 str(row.get("name", "N/A")),
                 str(row.get("sector", "N/A")),
                 _fmt_price(row.get("current_price")),
@@ -101,10 +113,30 @@ def format_passed_table(passed_df: pd.DataFrame) -> str:
                 _fmt_pct(row.get("roe_pct")),
                 _fmt_num(row.get("debt_to_equity"), suffix="%"),
                 _fmt_num(row.get("forward_pe"), suffix="x"),
+                _fmt_num(row.get("trailing_pe"), suffix="x"),
                 _fmt_pct(row.get("dividend_yield_pct")),
+                fcf_status,
+                earnings_date,
             ]
         )
     return _build_markdown_table(headers, rows)
+
+
+def format_passed_table(passed_df: pd.DataFrame) -> str:
+    """Format full screening results DataFrame into a Korean Markdown table."""
+    if passed_df.empty:
+        return "_이번 주 조건 충족 종목 없음_"
+    return _format_stock_rows(passed_df, include_new_tag=True)
+
+
+def format_new_entries_table(passed_df: pd.DataFrame) -> str:
+    """Format only newly detected (`is_new == True`) stocks into a Korean Markdown table."""
+    if passed_df.empty or "is_new" not in passed_df.columns:
+        return "이번 주 신규 진입 종목이 없습니다."
+    new_df = passed_df[passed_df["is_new"] == True]  # noqa: E712
+    if new_df.empty:
+        return "이번 주 신규 진입 종목이 없습니다."
+    return _format_stock_rows(new_df, include_new_tag=True)
 
 
 def format_monthly_tracking_table(tracking_df: Optional[pd.DataFrame]) -> str:
@@ -148,6 +180,59 @@ def format_monthly_tracking_table(tracking_df: Optional[pd.DataFrame]) -> str:
     return _build_markdown_table(headers, rows)
 
 
+def select_briefing_candidates(passed_df: pd.DataFrame, max_count: int = 5) -> pd.DataFrame:
+    """Select up to 5 top briefing candidates prioritizing healthy balance sheets & positive FCF.
+
+    Priority tiers:
+        1. D/E <= 100% AND FCF == '흑자' AND is_new == True (ordered by deepest 200W SMA gap)
+        2. D/E <= 100% AND FCF == '흑자' (ordered by deepest 200W SMA gap)
+        3. Remaining passed stocks (ordered by is_new desc, deepest 200W SMA gap)
+    """
+    if passed_df.empty:
+        return passed_df.copy()
+
+    df = passed_df.copy()
+    de_series = pd.to_numeric(df.get("debt_to_equity"), errors="coerce")
+    fcf_series = df.get("fcf_status", pd.Series(["N/A"] * len(df), index=df.index)).astype(str)
+    new_series = df.get("is_new", pd.Series([False] * len(df), index=df.index)).fillna(False).astype(bool)
+
+    is_prime = (de_series <= 100.0) & (fcf_series == "흑자")
+    df["_tier"] = 2
+    df.loc[is_prime & (~new_series), "_tier"] = 1
+    df.loc[is_prime & new_series, "_tier"] = 0
+    df["_new_rank"] = (~new_series).astype(int)
+
+    selected = (
+        df.sort_values(by=["_tier", "_new_rank", "disparity_pct"], ascending=[True, True, True])
+        .head(max_count)
+        .drop(columns=["_tier", "_new_rank"])
+        .reset_index(drop=True)
+    )
+    return selected
+
+
+def _strip_trailing_disclaimer(markdown_text: str) -> str:
+    """Remove redundant disclaimer lines at the bottom of the body (footer shows it once)."""
+    lines = markdown_text.rstrip().splitlines()
+    disclaimer_keywords = (
+        "투자 판단의 최종 책임",
+        "투자 판단의 책임",
+        "정보 제공 목적",
+        "투자 권유가 아니며",
+        "면책 조항",
+    )
+    while lines:
+        tail = lines[-1].strip()
+        if not tail or tail in ("---", "***", "___"):
+            lines.pop()
+            continue
+        if any(kw in tail for kw in disclaimer_keywords):
+            lines.pop()
+            continue
+        break
+    return "\n".join(lines).rstrip()
+
+
 def _build_zero_match_report(
     run_date: date,
     total_tickers: int,
@@ -155,34 +240,38 @@ def _build_zero_match_report(
     is_monthly: bool,
     monthly_table: str,
 ) -> str:
-    """Create a deterministic report when 0 stocks satisfy both criteria."""
+    """Create a deterministic conclusion-first report when 0 stocks satisfy all criteria."""
+    summary_section_num = 5 if is_monthly else 4
     sections = [
         f"# S&P 500 주간 스크리닝 리포트 ({run_date.isoformat()})",
         "",
-        "## 1. 이번 주 요약",
+        "## 1. 이번 주 요약 & 최우선 체크 포인트",
         f"- **기준일:** {run_date.isoformat()} (KST)",
-        f"- **조사 대상:** S&P 500 총 {total_tickers}개 종목 (1차 200주선 하회: {stage1_count}개)",
-        "- **조건 충족 종목 수:** **0개** (주봉 200이동평균선 하회 + ROE 20% 이상)",
-        "- **요약:** 이번 주 조건 충족 종목이 없습니다. 고ROE 우량주들이 전반적으로 200주선 상단에서 견조한 흐름을 유지하고 있어 신규 저평가 매수 후보가 포착되지 않았습니다.",
+        f"- **조사 대상:** S&P 500 총 {total_tickers}개 종목 (리츠 제외 · 1차 200주선 하회 {stage1_count}개)",
+        "- **최종 조건 충족 종목 수:** **0개** (주봉 200이동평균선 하회 + ROE 20% 이상 + 부채비율 150% 이하 + 리츠 제외)",
+        "- **최우선 체크 포인트:** 이번 주에는 강화된 재무 건전성 기준을 충족하는 신규 저평가 우량주가 포착되지 않았습니다.",
         "",
-        "## 2. 전수조사 통과 전체 종목 요약 표",
-        "이번 주 조건 충족 종목 없음.",
+        "## 2. 이번 주 신규 진입(NEW) 종목",
+        "이번 주 신규 진입 종목이 없습니다.",
         "",
         "## 3. 핵심 종목 심층 브리핑",
-        "해당 종목이 없어 심층 브리핑을 생략합니다.",
-        "",
-        "## 4. 최우선 체크 포인트",
-        "- **관심 1순위 종목:** 없음 (신규 포착 종목 부재)",
-        "- **가치 함정 경계 종목:** 없음",
+        "조건 충족 종목이 없어 심층 브리핑을 생략합니다.",
     ]
     if is_monthly:
         sections.extend(
             [
                 "",
-                "## 5. 과거 포착 종목 월간 추적 리포트",
+                "## 4. 과거 포착 종목 월간 추적 리포트",
                 monthly_table,
             ]
         )
+    sections.extend(
+        [
+            "",
+            f"## {summary_section_num}. 전체 조건 충족 종목 요약 표",
+            "이번 주 조건 충족 종목 없음.",
+        ]
+    )
     return "\n".join(sections)
 
 
@@ -191,106 +280,174 @@ def _build_fallback_report(
     total_tickers: int,
     stage1_count: int,
     passed_df: pd.DataFrame,
+    new_table: str,
     passed_table: str,
     is_monthly: bool,
     monthly_table: str,
     error_reason: str,
 ) -> str:
-    """Fallback Markdown report if Gemini API call fails after retries."""
+    """Fallback Markdown report if Gemini API call fails after all retries."""
+    summary_section_num = 5 if is_monthly else 4
+    new_count = int(passed_df["is_new"].sum()) if ("is_new" in passed_df.columns and not passed_df.empty) else 0
     sections = [
         f"# S&P 500 주간 스크리닝 리포트 ({run_date.isoformat()})",
         "",
         f"> **안내:** Gemini API 리포트 생성 중 일시적 오류가 발생하여 원본 스크리닝 데이터 요약본으로 대체 발송되었습니다. (`{error_reason}`)",
         "",
-        "## 1. 이번 주 요약",
+        "## 1. 이번 주 요약 & 최우선 체크 포인트",
         f"- **기준일:** {run_date.isoformat()} (KST)",
-        f"- **조사 대상:** S&P 500 총 {total_tickers}개 종목 (1차 200주선 하회: {stage1_count}개)",
-        f"- **최종 조건 충족 종목 수:** **{len(passed_df)}개**",
+        f"- **조사 대상:** S&P 500 총 {total_tickers}개 종목 (리츠 제외 · 1차 200주선 하회 {stage1_count}개)",
+        f"- **최종 조건 충족 종목 수:** **{len(passed_df)}개** (신규 진입: {new_count}개)",
         "",
-        "## 2. 전수조사 통과 전체 종목 요약 표 (200주선 괴리폭 큰 순)",
-        passed_table,
+        "## 2. 이번 주 신규 진입(NEW) 종목",
+        new_table,
     ]
     if is_monthly:
         sections.extend(
             [
                 "",
-                "## 5. 과거 포착 종목 월간 추적 리포트",
+                "## 4. 과거 포착 종목 월간 추적 리포트",
                 monthly_table,
             ]
         )
+    sections.extend(
+        [
+            "",
+            f"## {summary_section_num}. 전체 조건 충족 종목 요약 표",
+            passed_table,
+        ]
+    )
     return "\n".join(sections)
+
+
+def _fetch_recent_news_context(tickers: list[str], max_per_ticker: int = 3) -> str:
+    """Fetch recent news headlines from Yahoo Finance for priority briefing tickers.
+
+    Provides real recent earnings/guidance/news context alongside Google Search grounding
+    (and guarantees factual news context even if free-tier API keys hit Search grounding 429).
+    """
+    if not tickers:
+        return ""
+
+    blocks: list[str] = []
+    for ticker in tickers:
+        try:
+            raw_news = yf.Ticker(ticker).news or []
+            headlines: list[str] = []
+            for item in raw_news:
+                if not isinstance(item, dict):
+                    continue
+                content = item.get("content") if isinstance(item.get("content"), dict) else item
+                title = str(content.get("title") or item.get("title") or "").strip()
+                pub_date = str(content.get("pubDate") or "")[:10]
+                if title:
+                    entry = f"- [{pub_date}] {title}" if pub_date else f"- {title}"
+                    headlines.append(entry)
+                if len(headlines) >= max_per_ticker:
+                    break
+            if headlines:
+                blocks.append(f"**{ticker} 최근 뉴스:**\n" + "\n".join(headlines))
+        except Exception as exc:
+            logger.debug("Yahoo news lookup failed for %s: %s", ticker, exc)
+
+    if not blocks:
+        return ""
+    return "\n### [보조 참고 데이터] 핵심 종목 최근 뉴스 헤드라인 (Yahoo Finance)\n" + "\n\n".join(blocks) + "\n"
 
 
 def _build_prompt(
     run_date: date,
     total_tickers: int,
     stage1_count: int,
-    passed_count: int,
+    passed_df: pd.DataFrame,
+    briefing_df: pd.DataFrame,
     passed_table: str,
+    new_table: str,
     is_monthly: bool,
     monthly_table: str,
+    news_context: str = "",
 ) -> str:
-    """Construct the structured Korean analysis prompt for Gemini."""
+    """Construct the conclusion-first Korean equity research prompt with Search grounding instructions."""
+    passed_count = len(passed_df)
+    new_count = int(passed_df["is_new"].sum()) if ("is_new" in passed_df.columns and not passed_df.empty) else 0
+    briefing_tickers = briefing_df["ticker"].astype(str).tolist() if not briefing_df.empty else []
+    briefing_hint = ", ".join(briefing_tickers) if briefing_tickers else "없음"
+
+    summary_section_num = 5 if is_monthly else 4
+
     monthly_input = ""
     monthly_instruction = ""
     if is_monthly:
         monthly_input = f"""
-### [입력 데이터 2] 과거 포착 종목 월간 추적 데이터 (매월 첫째 주)
+### [입력 데이터 3] 과거 포착 종목 월간 추적 데이터 (매월 첫째 주)
 {monthly_table}
 """
         monthly_instruction = """
-5. `## 5. 과거 포착 종목 월간 추적 리포트`
-   - 섹션 제목 바로 아래에 반드시 `[[MONTHLY_TABLE]]` 토큰을 단독 줄로 그대로 배치하세요 (정확한 원본 표가 자동 삽입되므로 표를 직접 다시 옮겨 적지 마세요).
-   - 표 아래에 전체 평균 누적 수익률 및 SPY 대비 초과수익률(Alpha) 흐름을 요약하고, 이번 달 상태가 변경된 종목(`졸업` 또는 `퇴출`)의 사유와 시사점, `유지` 종목 중 주목할 만한 종목을 짚어주세요.
+4. `## 4. 과거 포착 종목 월간 추적 리포트`
+   - 섹션 제목 바로 아래에 반드시 `[[MONTHLY_TABLE]]` 토큰을 단독 줄로 배치하세요 (원본 표가 자동 삽입됩니다).
+   - 표 아래에 전체 평균 누적 수익률과 SPY 대비 초과수익률(Alpha) 흐름을 요약하고, 이번 달 상태가 변경된 종목(`졸업` 또는 `퇴출`)의 사유와 시사점, `유지` 종목 중 주목할 종목을 정리하세요.
 """
+
+    new_section_rule = (
+        "- 섹션 제목 바로 아래에 반드시 `[[NEW_TABLE]]` 토큰을 단독 줄로 배치하고, 그 아래에 신규 진입 종목들의 업종 분포와 공통 특징을 2~3줄로 간결하게 요약하세요."
+        if new_count > 0
+        else "- 이번 주 신규 진입 종목이 없으므로 `이번 주 신규 진입 종목이 없습니다.` 한 줄만 간결하게 기재하세요."
+    )
 
     zero_note = ""
     if passed_count == 0:
         zero_note = (
-            "\n※ 주의: 이번 주 신규 조건 충족 종목은 0개입니다. 섹션 1~4에서는 "
-            "'이번 주 조건 충족 종목 없음'을 명확히 안내하고, 섹션 5의 월간 추적 리포트 분석에 집중하세요.\n"
+            "\n※ 주의: 이번 주 신규 조건 충족 종목은 0개입니다. 섹션 1~3에서는 "
+            "'이번 주 조건 충족 종목 없음'을 명확히 안내하고, 섹션 4의 월간 추적 리포트 분석에 집중하세요.\n"
         )
 
-    return f"""당신은 미국 주식 펀더멘털 및 기술적 분석에 정통한 시니어 퀀트·가치투자 애널리스트입니다.
-아래 S&P 500 전수조사 데이터(조건: 주봉 200이동평균선 하회 AND ROE 20% 이상)를 바탕으로 한국어 주간 심층 리포트를 Markdown 형식으로 작성하세요.
+    return f"""당신은 글로벌 대형 증권사의 미국 주식 전담 시니어 리서치 애널리스트입니다.
+아래 S&P 500 전수조사 데이터(조건: 주봉 200이동평균선 하회 AND ROE 20% 이상 AND 부채비율 150% 이하 AND 리츠 섹터 제외)와 **Google 검색 결과**를 종합하여 한국어 주간 리서치 리포트를 Markdown 형식으로 작성하세요.
 
 ### [실행 메타 정보]
 - 기준일: {run_date.isoformat()} (KST)
-- 전체 조사 종목 수: {total_tickers}개
+- S&P 500 조사 대상: 총 {total_tickers}개 (리츠 섹터 및 부채비율 150% 초과/결측 종목 사전 제외)
 - 1차 통과(현재가 < 200주선): {stage1_count}개
-- 최종 통과(ROE >= 20%): {passed_count}개
-- 정렬 기준: 200주선 대비 하락 괴리폭이 큰 순 (이격도 내림차순: 가장 크게 눌린 종목이 최상단)
+- 최종 조건 충족 종목 수: {passed_count}개 (이번 주 신규 진입 `NEW`: {new_count}개)
+- 심층 브리핑 우선 선정 핵심 우량주(부채비율 100% 이하 · FCF 흑자 우선, 최대 5개): {briefing_hint}
 {zero_note}
-### [입력 데이터 1] 이번 주 전수조사 통과 전체 종목
+### [입력 데이터 1] 전체 조건 충족 종목 (200주선 괴리폭 큰 순)
 {passed_table}
-{monthly_input}
 
-### [작성 지침 — 반드시 아래 구조와 규칙을 준수하세요]
-- 문서 제목은 `# S&P 500 주간 스크리닝 리포트 ({run_date.isoformat()})`로 시작하세요.
-- 입력 데이터에 없는 수치를 지어내지 말고, 정량 지표는 반드시 제공된 표의 수치를 정확히 인용하세요.
-- 부채비율(D/E)이 과도하게 높거나(예: 200% 이상) 자사주 매입/자본잠식 영향으로 ROE가 인위적으로 부풀려졌을 가능성(ROE 착시)을 날카롭게 점검하세요.
-- 아래 섹션 번호와 제목을 정확히 사용하세요:
+### [입력 데이터 2] 이번 주 신규 진입(NEW) 종목
+{new_table}
+{news_context}{monthly_input}
 
-1. `## 1. 이번 주 요약`
-   - 기준일, 조건 충족 종목 수, 주로 포착된 섹터 분포 및 거시·업종 차원의 공통 하락 배경을 3~5줄로 핵심 요약하세요.
+### [작성 원칙 — 반드시 준수]
+- **Google 검색 그라운딩 활용:** 핵심 종목 심층 브리핑 작성 시 단순히 표의 수치만 추측하지 말고, 반드시 Google 검색을 통해 확인한 **최근 분기 실적, 가이던스 수정, 규제·소송 이슈, 경쟁 구도, 업황 변화 등 실제 최신 뉴스**를 근거로 하락 원인을 서술하세요.
+- **수치 정확성:** 정량 지표(현재가, 200주선 이격도, ROE, 부채비율, Forward/Trailing PER, 배당수익률, FCF, 실적발표일)는 반드시 제공된 표의 수치를 정확히 인용하세요. 입력 데이터에 없는 종목 티커를 지어내지 마세요.
+- **문체 및 품질 제약:**
+  - 격식 있는 한국어 금융 리서치 보고서 문체(`~합니다`, `~입니다`)를 일관되게 유지하세요.
+  - 불필요한 한영 혼용(예: "밸류에이션 레벨에서 트레이딩", "모멘텀 슬로우다운")이나 번역투, 오타 없이 자연스럽고 명료한 한국어로 작성하세요. (티커·Forward PER·ROE·FCF 같은 표준 금융 용어만 허용)
+  - **문서 맨 끝에 투자 유의 문구/면책 조항을 작성하지 마세요.** (이메일 하단 푸터에 1회만 자동 삽입됩니다.)
 
-2. `## 2. 전수조사 통과 전체 종목 요약 표`
-   - 섹션 제목 바로 아래에 반드시 `[[PASSED_TABLE]]` 토큰을 단독 줄로 그대로 배치하세요 (정확한 원본 표가 자동 삽입되므로 41개 등의 긴 표를 직접 다시 옮겨 적지 마세요).
+### [출력 구조 — 결론 우선(두괄식) 순서 엄수]
+문서 제목은 `# S&P 500 주간 스크리닝 리포트 ({run_date.isoformat()})`로 시작하고, 아래 섹션 순서와 제목을 정확히 따르세요:
+
+1. `## 1. 이번 주 요약 & 최우선 체크 포인트`
+   - 기준일, 조건 충족 종목 수(신규 진입 수 포함), 주요 섹터 분포 및 시장 전반의 공통 하락 배경을 3~4줄로 핵심 요약하세요.
+   - 바로 아래에 **최우선 체크 포인트**를 배치하세요:
+     - **관심 1순위 종목 (1개):** 부채비율이 낮고 잉여현금흐름이 견조하며 리스크 대비 반등 기대치가 가장 높은 종목과 근거
+     - **경계 / 관망 종목 (1개):** 필터를 통과했더라도 실적 가시성 저하, 구조적 경쟁 심화, 또는 상대적으로 높은 부채비율(100~150%) 등으로 보수적 접근이 필요한 종목과 근거
+
+2. `## 2. 이번 주 신규 진입(NEW) 종목`
+   {new_section_rule}
 
 3. `## 3. 핵심 종목 심층 브리핑`
-   - 통과 종목 중 주목도가 높은 **최대 5개** 종목을 선정해 종목별로 아래 형식에 맞춰 분석하세요:
-     - 소제목 형식: `### TICKER (기업명)` (예: `### NKE (NIKE, Inc.)`)
-     - **하락 원인 및 배경:** 최근 주가가 200주선 아래로 내려온 핵심 요인
-     - **고부채 / ROE 착시 점검:** D/E 비율과 자본구조 관점에서 높은 ROE의 질(Quality) 평가
-     - **밸류에이션 점검:** Forward PER, 52주 고점 대비 낙폭, 배당수익률 기준 가격 매력도
-     - **1줄 진단:** 반드시 `[일시적 조정 가능성 높음]`, `[구조적 리스크 주의]`, `[관망 필요]` 중 **정확히 하나를 대괄호 포함하여 맨 앞에 표기**한 뒤 1줄 근거 작성 (예: `[일시적 조정 가능성 높음] 브랜드 해자는 견고하나 단기 재고 조정 구간`)
-
-4. `## 4. 최우선 체크 포인트`
-   - **관심 1순위 종목 (1개):** 리스크 대비 반등 기대치가 가장 높은 종목과 이유
-   - **가치 함정 경계 종목 (1개):** 높은 ROE에도 불구하고 추격 매수를 주의해야 할 종목과 이유
+   - 위에서 제시된 우선 선정 핵심 우량주({briefing_hint}) 최대 5개에 대해 종목별로 아래 형식을 정확히 지켜 작성하세요:
+     - 소제목 형식: `### TICKER (기업명)` (예: `### LULU (lululemon athletica inc.)`)
+     - **최신 이슈 및 하락 원인:** Google 검색으로 확인한 실제 최근 분기 실적, 가이던스, 소송, 경쟁·업황 이슈 중심 분석
+     - **재무 건전성 및 현금흐름:** ROE, 부채비율(D/E), FCF(잉여현금흐름) 흑자 여부를 종합한 수익성의 질 평가
+     - **밸류에이션 및 일정:** Forward PER, Trailing PER, 배당수익률, 52주 고점 대비 낙폭, 다음 실적발표일 기준 투자 포인트
+     - **1줄 진단:** 반드시 `[일시적 조정 가능성 높음]`, `[구조적 리스크 주의]`, `[관망 필요]` 중 **정확히 하나를 대괄호 포함하여 맨 앞에 표기**한 뒤 1줄 근거 작성
 {monthly_instruction}
-
-마지막에 짧은 투자 유의 문구(본 리포트는 정량 데이터 기반 정보 제공 목적이며 투자 판단의 책임은 본인에게 있음)를 한 줄 추가하세요.
+{summary_section_num}. `## {summary_section_num}. 전체 조건 충족 종목 요약 표`
+   - 섹션 제목 바로 아래에 반드시 `[[PASSED_TABLE]]` 토큰을 단독 줄로 배치하세요 (정확한 원본 표가 자동 삽입되므로 표를 직접 옮겨 적지 마세요).
 """
 
 
@@ -303,7 +460,6 @@ def extract_diagnoses(report_markdown: str, tickers: list[str]) -> dict[str, str
     label_pattern = "|".join(re.escape(label) for label in DIAGNOSIS_LABELS)
     diag_regex = re.compile(rf"\[({label_pattern})\]")
 
-    # Split by level-3 headings (### TICKER ...) to associate diagnoses cleanly per ticker
     blocks = re.split(r"(?m)^###\s+", report_markdown)
     for block in blocks[1:]:
         first_line = block.splitlines()[0] if block.splitlines() else ""
@@ -322,6 +478,33 @@ def extract_diagnoses(report_markdown: str, tickers: list[str]) -> dict[str, str
     return diagnoses
 
 
+def _inject_tables(
+    text: str,
+    passed_table: str,
+    new_table: str,
+    is_monthly: bool,
+    monthly_table: str,
+) -> str:
+    """Deterministically replace table placeholder tokens with exact calculated Markdown tables."""
+    text = re.sub(
+        r"`?(?:\[\[PASSED_TABLE\]\]|\{\{?PASSED_TABLE\}\}?)`?",
+        lambda _: passed_table,
+        text,
+    )
+    text = re.sub(
+        r"`?(?:\[\[NEW_TABLE\]\]|\{\{?NEW_TABLE\}\}?)`?",
+        lambda _: new_table,
+        text,
+    )
+    if is_monthly:
+        text = re.sub(
+            r"`?(?:\[\[MONTHLY_TABLE\]\]|\{\{?MONTHLY_TABLE\}\}?)`?",
+            lambda _: monthly_table,
+            text,
+        )
+    return text
+
+
 def generate_report(
     run_date: date,
     total_tickers: int,
@@ -329,18 +512,18 @@ def generate_report(
     passed_df: pd.DataFrame,
     is_monthly: bool = False,
     monthly_df: Optional[pd.DataFrame] = None,
-    max_retries: int = 3,
+    max_retries: int = 2,
 ) -> tuple[str, dict[str, str]]:
-    """Generate the weekly Markdown report via Gemini API and extract 1-line diagnoses.
+    """Generate the weekly Markdown report via Gemini API with Google Search grounding.
 
     Returns:
         (report_markdown, diagnoses_by_ticker)
     """
     passed_table = format_passed_table(passed_df)
+    new_table = format_new_entries_table(passed_df)
     monthly_table = format_monthly_tracking_table(monthly_df) if is_monthly else ""
     passed_tickers = passed_df["ticker"].astype(str).tolist() if not passed_df.empty else []
 
-    # Fast deterministic path when 0 stocks passed AND there is no active monthly table to analyze
     if passed_df.empty and (not is_monthly or monthly_df is None or monthly_df.empty):
         logger.info("0 stocks passed criteria; generating deterministic zero-match report.")
         report = _build_zero_match_report(
@@ -360,6 +543,7 @@ def generate_report(
             total_tickers=total_tickers,
             stage1_count=stage1_count,
             passed_df=passed_df,
+            new_table=new_table,
             passed_table=passed_table,
             is_monthly=is_monthly,
             monthly_table=monthly_table,
@@ -367,14 +551,20 @@ def generate_report(
         )
         return fallback, {}
 
+    briefing_df = select_briefing_candidates(passed_df, max_count=5)
+    briefing_tickers = briefing_df["ticker"].astype(str).tolist() if not briefing_df.empty else []
+    news_context = _fetch_recent_news_context(briefing_tickers)
     prompt = _build_prompt(
         run_date=run_date,
         total_tickers=total_tickers,
         stage1_count=stage1_count,
-        passed_count=len(passed_df),
+        passed_df=passed_df,
+        briefing_df=briefing_df,
         passed_table=passed_table,
+        new_table=new_table,
         is_monthly=is_monthly,
         monthly_table=monthly_table,
+        news_context=news_context,
     )
 
     configured_model = os.getenv("GEMINI_MODEL", "").strip()
@@ -385,46 +575,54 @@ def generate_report(
         if model_name not in candidate_models:
             candidate_models.append(model_name)
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=60_000),
+    )
     last_error: Optional[Exception] = None
 
     for model_name in candidate_models:
-        for attempt in range(1, max_retries + 1):
+        use_search_grounding = True
+        attempt = 0
+        while attempt < max_retries:
+            attempt += 1
             try:
                 logger.info(
-                    "Calling Gemini API (%s) attempt %d/%d...",
+                    "Calling Gemini API (%s, google_search=%s) attempt %d/%d...",
                     model_name,
+                    use_search_grounding,
                     attempt,
                     max_retries,
                 )
+                config_kwargs: dict[str, Any] = {"temperature": 0.3}
+                if use_search_grounding:
+                    config_kwargs["tools"] = [{"google_search": {}}]
+
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt,
-                    config=types.GenerateContentConfig(
-                        temperature=0.3,
-                    ),
+                    config=types.GenerateContentConfig(**config_kwargs),
                 )
                 text = (response.text or "").strip()
                 if not text:
                     raise ValueError("Gemini API returned an empty response.")
 
-                # Deterministically inject exact calculated tables so LLM never introduces transcription typos
-                text = re.sub(
-                    r"`?(?:\[\[PASSED_TABLE\]\]|\{\{?PASSED_TABLE\}\}?)`?",
-                    lambda _: passed_table,
-                    text,
+                text = _inject_tables(
+                    text=text,
+                    passed_table=passed_table,
+                    new_table=new_table,
+                    is_monthly=is_monthly,
+                    monthly_table=monthly_table,
                 )
-                if is_monthly:
-                    text = re.sub(
-                        r"`?(?:\[\[MONTHLY_TABLE\]\]|\{\{?MONTHLY_TABLE\}\}?)`?",
-                        lambda _: monthly_table,
-                        text,
-                    )
+                label_pattern = "|".join(re.escape(label) for label in DIAGNOSIS_LABELS)
+                text = re.sub(rf"\[\[({label_pattern})\]\]", r"[\1]", text)
+                text = _strip_trailing_disclaimer(text)
 
                 diagnoses = extract_diagnoses(text, passed_tickers)
                 logger.info(
-                    "Gemini report generated successfully via %s (%d chars, %d diagnoses extracted).",
+                    "Gemini report generated successfully via %s (grounding=%s, %d chars, %d diagnoses extracted).",
                     model_name,
+                    use_search_grounding,
                     len(text),
                     len(diagnoses),
                 )
@@ -440,10 +638,27 @@ def generate_report(
                     )
                     break
 
+                if use_search_grounding and (
+                    "429" in err_str
+                    or "RESOURCE_EXHAUSTED" in err_str
+                    or "INVALID_ARGUMENT" in err_str
+                    or ("400" in err_str and "search" in err_str.lower())
+                ):
+                    logger.warning(
+                        "Google Search grounding unavailable/quota-limited on %s (%s); "
+                        "retrying without google_search tool using Yahoo Finance news context.",
+                        model_name,
+                        err_str[:160],
+                    )
+                    use_search_grounding = False
+                    attempt = 0  # Give non-search mode full retry budget on this model
+                    continue
+
                 wait_sec = 2**attempt
                 logger.warning(
-                    "Gemini API (%s) call failed on attempt %d/%d: %s",
+                    "Gemini API (%s, google_search=%s) call failed on attempt %d/%d: %s",
                     model_name,
+                    use_search_grounding,
                     attempt,
                     max_retries,
                     exc,
@@ -457,6 +672,7 @@ def generate_report(
         total_tickers=total_tickers,
         stage1_count=stage1_count,
         passed_df=passed_df,
+        new_table=new_table,
         passed_table=passed_table,
         is_monthly=is_monthly,
         monthly_table=monthly_table,

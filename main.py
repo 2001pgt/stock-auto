@@ -114,7 +114,7 @@ def main() -> int:
     if should_send_email:
         validate_email_env()
 
-    # 1. Screen S&P 500 (2-stage filter: 200W SMA -> ROE >= 20%)
+    # 1. Screen S&P 500 (2-stage filter: non-REIT, 200W SMA -> ROE >= 20% & 0 <= D/E <= 150%)
     screening = screener.run_screening(limit=args.limit)
 
     # 2. Load history & evaluate monthly tracking BEFORE adding today's brand-new stocks
@@ -127,20 +127,26 @@ def main() -> int:
             roe_cache=screening.roe_cache,
         )
 
-    # 3. Generate Gemini Korean Markdown report & parse per-ticker 1-line diagnoses
+    # 3. Tag newly detected (NEW) stocks against existing active ('유지') history
+    tagged_passed_df = tracker.tag_new_detections(
+        passed_df=screening.passed_df,
+        history_df=history_df,
+    )
+
+    # 4. Generate Gemini Korean Markdown report (with Google Search grounding) & parse diagnoses
     report_md, diagnoses = reporter.generate_report(
         run_date=run_date,
         total_tickers=screening.total_tickers,
         stage1_count=screening.stage1_count,
-        passed_df=screening.passed_df,
+        passed_df=tagged_passed_df,
         is_monthly=is_monthly,
         monthly_df=monthly_df,
     )
 
-    # 4. Append newly detected stocks to history (deduplicating active '유지' stocks)
+    # 5. Append newly detected stocks to history (deduplicating active '유지' stocks)
     history_df, added_tickers = tracker.append_new_detections(
         history_df=history_df,
-        passed_df=screening.passed_df,
+        passed_df=tagged_passed_df,
         detected_date=run_date,
         diagnoses=diagnoses,
     )

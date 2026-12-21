@@ -359,6 +359,28 @@ def evaluate_monthly_tracking(
     return updated_history, tracking_df
 
 
+def tag_new_detections(
+    passed_df: pd.DataFrame,
+    history_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Flag stocks in `passed_df` that are not currently active ('유지') in `history_df`."""
+    tagged = passed_df.copy()
+    if tagged.empty:
+        tagged["is_new"] = pd.Series(dtype=bool)
+        return tagged
+
+    active_tickers = set(
+        history_df.loc[history_df["status"] == STATUS_HOLD, "ticker"]
+        .astype(str)
+        .str.strip()
+        .tolist()
+    )
+    tagged["is_new"] = ~tagged["ticker"].astype(str).str.strip().isin(active_tickers)
+    new_count = int(tagged["is_new"].sum())
+    logger.info("Tagged %d/%d passed stocks as NEW entries this week.", new_count, len(tagged))
+    return tagged
+
+
 def append_new_detections(
     history_df: pd.DataFrame,
     passed_df: pd.DataFrame,

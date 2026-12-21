@@ -1,4 +1,6 @@
-"""Markdown-to-HTML email formatter and Gmail SMTP SSL sender."""
+"""Markdown-to-HTML email formatter (with conditional table highlights & PDF optimization)
+and Gmail SMTP SSL sender.
+"""
 
 from __future__ import annotations
 
@@ -12,8 +14,10 @@ from email.header import Header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr
+from typing import Optional
 
 import markdown
+from lxml import html as lxml_html
 
 logger = logging.getLogger(__name__)
 
@@ -21,88 +25,218 @@ SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 SMTP_TIMEOUT_SEC = 30
 
-
-def _add_inline_style(html: str, tag: str, extra_style: str) -> str:
-    """Attach or merge inline CSS onto all opening occurrences of an HTML tag."""
-    pattern = re.compile(rf"<{tag}(\s[^>]*)?>", re.IGNORECASE)
-
-    def _replacer(match: re.Match[str]) -> str:
-        attrs = match.group(1) or ""
-        style_match = re.search(r'style="([^"]*)"', attrs, re.IGNORECASE)
-        if style_match:
-            existing = style_match.group(1).rstrip(";")
-            merged = f"{extra_style};{existing};" if existing else f"{extra_style};"
-            new_attrs = attrs[: style_match.start()] + f'style="{merged}"' + attrs[style_match.end() :]
-            return f"<{tag}{new_attrs}>"
-        return f'<{tag}{attrs} style="{extra_style}">'
-
-    return pattern.sub(_replacer, html)
+PRIME_DE_MAX = 100.0
+PRIME_FORWARD_PE_MAX = 15.0
+WARN_DE_MIN = 120.0
 
 
-def _inject_inline_styles(html_body: str) -> str:
-    """Apply inline CSS to key HTML elements for consistent rendering across email clients."""
-    styled = html_body
-    styled = re.sub(
-        r"<table(\s[^>]*)?>",
+def _merge_inline_style(element: lxml_html.HtmlElement, extra_style: str) -> None:
+    """Append/merge inline CSS declarations onto an lxml HTML element."""
+    existing = (element.get("style") or "").strip().rstrip(";")
+    addition = extra_style.strip().rstrip(";")
+    merged = f"{existing};{addition};" if existing else f"{addition};"
+    element.set("style", merged)
+
+
+def _parse_numeric_cell(text: str) -> Optional[float]:
+    """Extract float from formatted numeric cells like '46.18%', '12.03x', '$90.23'."""
+    cleaned = text.strip().replace(",", "")
+    if not cleaned or cleaned.upper() == "N/A":
+        return None
+    match = re.search(r"[-+]?\d+(?:\.\d+)?", cleaned)
+    if not match:
+        return None
+    try:
+        return float(match.group(0))
+    except ValueError:
+        return None
+
+
+def _style_ticker_cell_with_new_badge(cell: lxml_html.HtmlElement) -> None:
+    """Convert `[NEW]` marker inside a ticker cell into a styled inline badge."""
+    raw_text = "".join(cell.itertext()).strip()
+    _merge_inline_style(cell, "white-space:nowrap;font-weight:600")
+    if "[NEW]" not in raw_text:
+        return
+
+    ticker_only = raw_text.replace("[NEW]", "").strip()
+    for child in list(cell):
+        cell.remove(child)
+    cell.text = ticker_only
+    badge = lxml_html.Element("span")
+    badge.set(
+        "style",
         (
-            '<div style="overflow-x:auto;margin:16px 0;">'
-            '<table style="width:100%;border-collapse:collapse;font-size:13px;'
-            'line-height:1.5;border:1px solid #d0d7de;">'
+            "display:inline-block;margin-left:5px;padding:1px 5px;font-size:10px;"
+            "font-weight:700;color:#ffffff;background-color:#2563eb;"
+            "border-radius:3px;vertical-align:middle;line-height:1.3;"
         ),
-        styled,
-        flags=re.IGNORECASE,
     )
-    styled = re.sub(r"</table>", "</table></div>", styled, flags=re.IGNORECASE)
+    badge.text = "NEW"
+    cell.append(badge)
 
-    styled = _add_inline_style(
-        styled,
-        "th",
+
+def _style_table_element(table: lxml_html.HtmlElement) -> None:
+    """Apply email-safe inline styles, conditional highlights, and PDF break rules to a table."""
+    _merge_inline_style(
+        table,
         (
-            "background-color:#1e3a5f;color:#ffffff;font-weight:600;"
-            "padding:10px 8px;border:1px solid #1e3a5f;text-align:left;white-space:nowrap"
+            "width:100%;border-collapse:collapse;font-size:12px;"
+            "line-height:1.45;border:1px solid #d0d7de;page-break-inside:auto"
         ),
     )
-    styled = _add_inline_style(
-        styled,
-        "td",
-        "padding:8px;border:1px solid #d0d7de;color:#1f2328;vertical-align:top",
-    )
-    styled = _add_inline_style(
-        styled,
-        "h1",
-        "font-size:22px;color:#0f2942;margin:0 0 16px 0;padding-bottom:10px;border-bottom:2px solid #1e3a5f",
-    )
-    styled = _add_inline_style(
-        styled,
-        "h2",
-        "font-size:17px;color:#1e3a5f;margin:28px 0 12px 0;padding:6px 0 6px 12px;border-left:4px solid #2563eb;background-color:#f4f7fb",
-    )
-    styled = _add_inline_style(
-        styled,
-        "h3",
-        "font-size:15px;color:#0f2942;margin:20px 0 8px 0;padding-bottom:4px;border-bottom:1px solid #e5e7eb",
-    )
-    styled = _add_inline_style(
-        styled,
-        "blockquote",
-        "margin:14px 0;padding:10px 14px;border-left:4px solid #f59e0b;background-color:#fffbeb;color:#78350f",
-    )
-    styled = re.sub(
-        r"<hr\s*/?>",
-        '<hr style="border:none;border-top:1px solid #e5e7eb;margin:20px 0;" />',
-        styled,
-        flags=re.IGNORECASE,
-    )
-    return styled
+
+    headers: list[str] = []
+    for th in table.xpath(".//thead//th"):
+        headers.append("".join(th.itertext()).strip())
+        _merge_inline_style(
+            th,
+            (
+                "background-color:#1e3a5f;color:#ffffff;font-weight:600;"
+                "padding:9px 6px;border:1px solid #1e3a5f;text-align:left;white-space:nowrap"
+            ),
+        )
+
+    ticker_idx = next((i for i, h in enumerate(headers) if "티커" in h), None)
+    name_idx = next((i for i, h in enumerate(headers) if "기업명" in h), None)
+    de_idx = next((i for i, h in enumerate(headers) if "부채비율" in h or "D/E" in h), None)
+    fpe_idx = next((i for i, h in enumerate(headers) if "Forward PER" in h), None)
+    is_stock_summary_table = (de_idx is not None and fpe_idx is not None)
+
+    for tr in table.xpath(".//tr"):
+        _merge_inline_style(tr, "page-break-inside:avoid;break-inside:avoid")
+
+    body_rows = table.xpath(".//tbody/tr")
+    for row_num, tr in enumerate(body_rows):
+        cells = tr.xpath("./td")
+        if not cells:
+            continue
+
+        de_val = (
+            _parse_numeric_cell("".join(cells[de_idx].itertext()))
+            if (de_idx is not None and de_idx < len(cells))
+            else None
+        )
+        fpe_val = (
+            _parse_numeric_cell("".join(cells[fpe_idx].itertext()))
+            if (fpe_idx is not None and fpe_idx < len(cells))
+            else None
+        )
+
+        is_prime_value = (
+            is_stock_summary_table
+            and de_val is not None
+            and de_val <= PRIME_DE_MAX
+            and fpe_val is not None
+            and 0 < fpe_val <= PRIME_FORWARD_PE_MAX
+        )
+        is_high_de = (
+            is_stock_summary_table
+            and de_val is not None
+            and de_val > WARN_DE_MIN
+        )
+
+        if is_prime_value:
+            row_bg = "#eef8f0"
+        else:
+            row_bg = "#f8fafc" if row_num % 2 == 1 else "#ffffff"
+
+        for col_idx, td in enumerate(cells):
+            _merge_inline_style(
+                td,
+                f"padding:7px 6px;border:1px solid #d0d7de;color:#1f2328;vertical-align:middle;background-color:{row_bg}",
+            )
+
+            if col_idx == ticker_idx:
+                _style_ticker_cell_with_new_badge(td)
+            elif col_idx == name_idx:
+                full_name = "".join(td.itertext()).strip()
+                td.set("title", full_name)
+                _merge_inline_style(
+                    td,
+                    "max-width:160px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis",
+                )
+            elif col_idx == de_idx and is_high_de:
+                _merge_inline_style(td, "color:#c0392b;font-weight:700")
+
+    # Wrap table in horizontal-scroll container + compact legend for stock tables
+    parent = table.getparent()
+    if parent is not None:
+        wrapper = lxml_html.Element("div")
+        wrapper.set("style", "overflow-x:auto;margin:14px 0;")
+        idx_in_parent = parent.index(table)
+        parent.remove(table)
+        wrapper.append(table)
+
+        if is_stock_summary_table:
+            legend = lxml_html.Element("p")
+            legend.set(
+                "style",
+                "margin:6px 0 0 0;font-size:11px;color:#64748b;line-height:1.4;",
+            )
+            legend.text = (
+                "※ 표기 안내: 연한 초록색 행 = 부채비율 100% 이하 & Forward PER 15배 이하 핵심 저평가 우량주 · "
+                "붉은색 부채비율 = 120% 초과 주의 · NEW 배지 = 이번 주 신규 진입 종목"
+            )
+            wrapper.append(legend)
+
+        parent.insert(idx_in_parent, wrapper)
+
+
+def _style_html_fragment(raw_html: str) -> str:
+    """Parse Markdown-rendered HTML fragment with lxml and apply email/PDF-safe inline CSS."""
+    if not raw_html.strip():
+        return ""
+
+    container = lxml_html.fragment_fromstring(raw_html, create_parent="div")
+
+    for h1 in container.xpath(".//h1"):
+        _merge_inline_style(
+            h1,
+            "font-size:21px;color:#0f2942;margin:0 0 16px 0;padding-bottom:10px;border-bottom:2px solid #1e3a5f",
+        )
+    for h2 in container.xpath(".//h2"):
+        _merge_inline_style(
+            h2,
+            (
+                "font-size:16px;color:#1e3a5f;margin:26px 0 12px 0;padding:7px 0 7px 12px;"
+                "border-left:4px solid #2563eb;background-color:#f4f7fb;page-break-after:avoid;break-after:avoid"
+            ),
+        )
+    for h3 in container.xpath(".//h3"):
+        _merge_inline_style(
+            h3,
+            (
+                "font-size:14.5px;color:#0f2942;margin:18px 0 8px 0;padding-bottom:4px;"
+                "border-bottom:1px solid #e5e7eb;page-break-after:avoid;break-after:avoid"
+            ),
+        )
+    for bq in container.xpath(".//blockquote"):
+        _merge_inline_style(
+            bq,
+            "margin:14px 0;padding:10px 14px;border-left:4px solid #f59e0b;background-color:#fffbeb;color:#78350f",
+        )
+    for hr in container.xpath(".//hr"):
+        _merge_inline_style(hr, "border:none;border-top:1px solid #e5e7eb;margin:20px 0")
+
+    for table in list(container.xpath(".//table")):
+        _style_table_element(table)
+
+    inner_parts: list[str] = []
+    if container.text:
+        inner_parts.append(container.text)
+    for child in container:
+        inner_parts.append(lxml_html.tostring(child, encoding="unicode", method="html"))
+    return "".join(inner_parts)
 
 
 def markdown_to_html_email(report_markdown: str, run_date: date) -> str:
-    """Convert Markdown report into a clean, styled HTML email document."""
+    """Convert Markdown report into a styled, print/PDF-friendly HTML email document."""
     raw_html = markdown.markdown(
         report_markdown,
         extensions=["tables", "fenced_code", "sane_lists"],
     )
-    styled_body = _inject_inline_styles(raw_html)
+    styled_body = _style_html_fragment(raw_html)
 
     return f"""<!DOCTYPE html>
 <html lang="ko">
@@ -119,7 +253,7 @@ def markdown_to_html_email(report_markdown: str, run_date: date) -> str:
       line-height: 1.65;
     }}
     .container {{
-      max-width: 860px;
+      max-width: 960px;
       margin: 0 auto;
       background-color: #ffffff;
       border: 1px solid #e5e7eb;
@@ -147,9 +281,6 @@ def markdown_to_html_email(report_markdown: str, run_date: date) -> str:
       padding: 24px 28px 28px 28px;
       font-size: 14px;
     }}
-    .content tr:nth-child(even) td {{
-      background-color: #f8fafc;
-    }}
     .content ul, .content ol {{
       padding-left: 20px;
       margin: 8px 0 14px 0;
@@ -164,6 +295,13 @@ def markdown_to_html_email(report_markdown: str, run_date: date) -> str:
       font-family: Consolas, monospace;
       font-size: 12px;
     }}
+    tr {{
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }}
+    thead {{
+      display: table-header-group;
+    }}
     .footer {{
       padding: 14px 28px;
       background-color: #f8fafc;
@@ -172,19 +310,45 @@ def markdown_to_html_email(report_markdown: str, run_date: date) -> str:
       color: #64748b;
       text-align: center;
     }}
+    @media print {{
+      body {{
+        background-color: #ffffff;
+        padding: 0;
+      }}
+      .container {{
+        max-width: 100%;
+        border: none;
+        border-radius: 0;
+        box-shadow: none;
+      }}
+      table {{
+        page-break-inside: auto;
+      }}
+      tr {{
+        page-break-inside: avoid;
+        break-inside: avoid;
+      }}
+      thead {{
+        display: table-header-group;
+      }}
+      h2, h3 {{
+        page-break-after: avoid;
+        break-after: avoid;
+      }}
+    }}
   </style>
 </head>
 <body>
   <div class="container">
     <div class="header">
       <p class="header-title">S&amp;P 500 주간 스크리닝 &amp; 심층 리포트</p>
-      <p class="header-sub">조건: 주봉 200이동평균선 하회 + ROE 20% 이상 &middot; 기준일: {run_date.isoformat()} (KST)</p>
+      <p class="header-sub">조건: 주봉 200이동평균선 하회 &middot; ROE 20% 이상 &middot; 부채비율 150% 이하 &middot; 리츠 제외 &middot; 기준일: {run_date.isoformat()} (KST)</p>
     </div>
     <div class="content">
       {styled_body}
     </div>
     <div class="footer">
-      자동 발송 리포트 (GitHub Actions + Gemini API) &middot; 투자 판단의 최종 책임은 투자자 본인에게 있습니다.
+      자동 발송 리포트 (GitHub Actions + Gemini API) &middot; 본 리포트는 정량 데이터 및 공개 뉴스 기반 정보 제공 목적이며, 투자 판단의 최종 책임은 투자자 본인에게 있습니다.
     </div>
   </div>
 </body>
