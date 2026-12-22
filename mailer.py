@@ -76,13 +76,41 @@ def _style_ticker_cell_with_new_badge(cell: lxml_html.HtmlElement) -> None:
     cell.append(badge)
 
 
+def _parse_forward_per_cell(text: str) -> Optional[float]:
+    """Parse Forward PER from either merged '12.0x / 8.1x' or single '12.0x' cell."""
+    left_part = text.split("/")[0].strip() if "/" in text else text.strip()
+    return _parse_numeric_cell(left_part)
+
+
+NOWRAP_HEADER_KEYWORDS = (
+    "티커",
+    "현재가",
+    "포착가",
+    "200주선",
+    "이격도",
+    "52주",
+    "ROE",
+    "부채비율",
+    "D/E",
+    "PER",
+    "배당",
+    "FCF",
+    "실적발표일",
+    "포착일",
+    "수익률",
+    "SPY",
+    "Alpha",
+    "상태",
+)
+
+
 def _style_table_element(table: lxml_html.HtmlElement) -> None:
-    """Apply email-safe inline styles, conditional highlights, and PDF break rules to a table."""
+    """Apply email-safe inline styles, conditional highlights, and PDF landscape rules to a table."""
     _merge_inline_style(
         table,
         (
-            "width:100%;border-collapse:collapse;font-size:12px;"
-            "line-height:1.45;border:1px solid #d0d7de;page-break-inside:auto"
+            "width:100%;border-collapse:collapse;font-size:11.5px;"
+            "line-height:1.4;border:1px solid #d0d7de;page-break-inside:auto"
         ),
     )
 
@@ -93,14 +121,22 @@ def _style_table_element(table: lxml_html.HtmlElement) -> None:
             th,
             (
                 "background-color:#1e3a5f;color:#ffffff;font-weight:600;"
-                "padding:9px 6px;border:1px solid #1e3a5f;text-align:left;white-space:nowrap"
+                "padding:6px 8px;border:1px solid #1e3a5f;text-align:left;white-space:nowrap"
             ),
         )
 
     ticker_idx = next((i for i, h in enumerate(headers) if "티커" in h), None)
     name_idx = next((i for i, h in enumerate(headers) if "기업명" in h), None)
     de_idx = next((i for i, h in enumerate(headers) if "부채비율" in h or "D/E" in h), None)
-    fpe_idx = next((i for i, h in enumerate(headers) if "Forward PER" in h), None)
+    fpe_idx = next(
+        (i for i, h in enumerate(headers) if "Fwd / TTM PER" in h or "Forward PER" in h),
+        None,
+    )
+    nowrap_indices = {
+        i
+        for i, h in enumerate(headers)
+        if any(keyword in h for keyword in NOWRAP_HEADER_KEYWORDS)
+    }
     is_stock_summary_table = (de_idx is not None and fpe_idx is not None)
 
     for tr in table.xpath(".//tr"):
@@ -118,7 +154,7 @@ def _style_table_element(table: lxml_html.HtmlElement) -> None:
             else None
         )
         fpe_val = (
-            _parse_numeric_cell("".join(cells[fpe_idx].itertext()))
+            _parse_forward_per_cell("".join(cells[fpe_idx].itertext()))
             if (fpe_idx is not None and fpe_idx < len(cells))
             else None
         )
@@ -144,7 +180,7 @@ def _style_table_element(table: lxml_html.HtmlElement) -> None:
         for col_idx, td in enumerate(cells):
             _merge_inline_style(
                 td,
-                f"padding:7px 6px;border:1px solid #d0d7de;color:#1f2328;vertical-align:middle;background-color:{row_bg}",
+                f"padding:6px 8px;border:1px solid #d0d7de;color:#1f2328;vertical-align:middle;background-color:{row_bg}",
             )
 
             if col_idx == ticker_idx:
@@ -156,7 +192,10 @@ def _style_table_element(table: lxml_html.HtmlElement) -> None:
                     td,
                     "max-width:160px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis",
                 )
-            elif col_idx == de_idx and is_high_de:
+            elif col_idx in nowrap_indices:
+                _merge_inline_style(td, "white-space:nowrap")
+
+            if col_idx == de_idx and is_high_de:
                 _merge_inline_style(td, "color:#c0392b;font-weight:700")
 
     # Wrap table in horizontal-scroll container + compact legend for stock tables
@@ -309,6 +348,10 @@ def markdown_to_html_email(report_markdown: str, run_date: date) -> str:
       font-size: 12px;
       color: #64748b;
       text-align: center;
+    }}
+    @page {{
+      size: landscape;
+      margin: 10mm;
     }}
     @media print {{
       body {{
